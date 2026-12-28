@@ -5,7 +5,7 @@
 带参数：直接调用原命令行接口，方便脚本化。
     galgame-demosaic.exe triage <游戏目录> [--out 输出根目录] [--tools 工具目录]
     galgame-demosaic.exe scan   <游戏目录> [--out 输出目录]
-    galgame-demosaic.exe apply  <游戏目录> --scan <scan.json> [--dry-run] [--ids ...] [--file-substr ...] [--all-auto] [--keep-first]
+    galgame-demosaic.exe apply  <游戏目录> --scan <scan.json> [--dry-run] [--ids "<候选id>;..."] [--file-substr ...] [--all-auto] [--keep-first]
     galgame-demosaic.exe rollback --patch <patch_log.json> [--force]
 """
 import argparse
@@ -13,13 +13,14 @@ import contextlib
 import ctypes
 import io
 import json
+import math
 import os
 import sys
 import threading
 import traceback
 
-APP_NAME = "游戏去码工具 v6"
-APP_TITLE = "游戏去码工具 v6 — galgame-demosaic 便携版"
+APP_NAME = "游戏去码工具 v8"
+APP_TITLE = "游戏去码工具 v8 — galgame-demosaic 便携版"
 
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
@@ -30,36 +31,40 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-import fast_demosaic_v6 as core  # noqa: E402
+import fast_demosaic_v8 as core  # noqa: E402
 import triage as triage_mod  # noqa: E402
 
-AUTO_ACTIONS = ("material_float", "shader_colmask")
+AUTO_ACTIONS = core.AUTO_ACTIONS
 ACTION_LABEL = {
-    "material_float": "Material 数值",
+    "material_float": "材质数值（白名单）",
+    "material_int": "材质整数（手动）",
     "shader_colmask": "Shader colMask",
+    "shader_blockratio": "Shader 专项（白名单）",
 }
 
-HELP_TEXT = """游戏去码工具 v6（galgame-demosaic 便携版）
+HELP_TEXT = """游戏去码工具 v8（galgame-demosaic 便携版）
 
 不带参数直接运行：打开图形界面（推荐）。
-带参数运行：命令行模式，参数与原脚本一致。
+带参数运行：命令行模式，参数与 v8 核心脚本一致。
 
 命令：
   triage   <游戏目录> [--out 输出根目录] [--tools 工具目录]
       只读体检，报告写到 <输出根目录>/<游戏名>/triage.md
   scan     <游戏目录> [--out 输出目录]
-      只读扫描 Unity 资产，生成 scan.json 与 scan.md
-  apply    <游戏目录> --scan <scan.json> [--dry-run] [--ids "<相对路径>#<PathID>,..."]
+      只读扫描 Unity 资产，生成 scan.json 与 scan.md（按 v8 白名单给出候选）
+  apply    <游戏目录> --scan <scan.json> [--dry-run] [--ids "<候选id>;..."]
            [--file-substr 子串] [--all-auto] [--keep-first]
-      按白名单备份后修补；实际修改必须给 --ids 或 --all-auto
+      按候选 id 逐条选择，备份后同对象批量写入并回读校验
+      （旧式 文件#PathID 仍兼容，但会展开为该对象全部自动候选并提示）
   rollback --patch <patch_log.json> [--force]
-      按补丁日志还原备份
+      按补丁日志还原备份；拒绝/失败返回非零退出码
+      支持 latest 与 patch_logs/<批次>.json 单独回滚
 
 示例：
   galgame-demosaic.exe triage "D:\\Games\\SomeGame"
   galgame-demosaic.exe scan   "D:\\Games\\SomeGame" --out "D:\\demosaic-out\\SomeGame"
-  galgame-demosaic.exe apply  "D:\\Games\\SomeGame" --scan "D:\\demosaic-out\\SomeGame\\scan.json" --dry-run
-  galgame-demosaic.exe apply  "D:\\Games\\SomeGame" --scan "D:\\demosaic-out\\SomeGame\\scan.json" --ids "SomeGame_Data/sharedassets1.assets#127"
+  galgame-demosaic.exe apply  "D:\\Games\\SomeGame" --scan "D:\\demosaic-out\\SomeGame\\scan.json" --dry-run --all-auto
+  galgame-demosaic.exe apply  "D:\\Games\\SomeGame" --scan "D:\\demosaic-out\\SomeGame\\scan.json" --ids "SomeGame_Data/sharedassets4.assets#238#material_float#_BlockRatio"
   galgame-demosaic.exe rollback --patch "D:\\demosaic-out\\SomeGame\\patch_log.json"
 """
 
@@ -240,7 +245,7 @@ def gui_main():
     win = QtWidgets.QWidget()
     win.setWindowTitle(APP_TITLE)
     win.resize(1080, 800)
-    win.setMinimumSize(960, 700)
+    win.setMinimumSize(860, 520)
 
     state = {
         "busy": False,
@@ -292,9 +297,9 @@ def gui_main():
     root_lay.setSpacing(8)
 
     head = QtWidgets.QHBoxLayout()
-    lbl_title = QtWidgets.QLabel("游戏去码工具 v6")
+    lbl_title = QtWidgets.QLabel("游戏去码工具 v8")
     lbl_title.setObjectName("title")
-    lbl_sub = QtWidgets.QLabel("galgame-demosaic 便携版 · 只读扫描 → 白名单修补 → 自动备份 / 可回滚")
+    lbl_sub = QtWidgets.QLabel("galgame-demosaic 便携版 · 只读扫描 → 白名单逐条勾选 → 同对象批量写 → 失败不覆盖旧日志 / 自动备份可回滚")
     lbl_sub.setObjectName("subtitle")
     head.addWidget(lbl_title)
     head.addWidget(lbl_sub, 0, Qt.AlignBottom)
@@ -471,8 +476,8 @@ def gui_main():
     log_box = QtWidgets.QTextEdit()
     log_box.setObjectName("log")
     log_box.setReadOnly(True)
-    log_box.setMinimumHeight(150)
-    log_box.setMaximumHeight(190)
+    log_box.setMinimumHeight(108)
+    log_box.setMaximumHeight(160)
     lc_lay.addWidget(log_box)
     root_lay.addWidget(log_card)
 
@@ -540,8 +545,19 @@ def gui_main():
             append_log("体检报告：" + os.path.join(game_out_dir(), "triage.md") + "\n", "info")
         elif tag == "apply" and rc == 0:
             append_log("补丁日志：" + os.path.join(game_out_dir(), "patch_log.json") + "\n", "info")
+            append_log("修补成功，正在重新扫描以刷新候选列表…\n", "info")
+            on_scan()
+        elif tag == "rollback" and rc == 0:
+            append_log("回滚成功，正在重新扫描以刷新候选列表…\n", "info")
+            on_scan()
         elif rc != 0 and tag == "apply":
-            warn_box("修补未成功或回读校验失败（退出码 %s）。\n如已改动，脚本会自动用备份恢复；详情见日志。" % rc)
+            warn_box("修补未完成、被拒绝或部分候选被跳过（退出码 %s）。\n"
+                     "未写入时旧 patch_log.json 保持不变；如已写入，可用“⑥ 回滚上次修补”还原。\n"
+                     "详情见日志。" % rc)
+        elif rc != 0 and tag == "dryrun":
+            warn_box("预演发现候选会被跳过或失败（退出码 %s）。\n请看日志中的 [跳过]/[失败] 原因，重新扫描后再试。" % rc)
+        elif rc != 0 and tag == "rollback":
+            warn_box("回滚未完成或被拒绝（退出码 %s）。\n文件可能已被其他程序改动，未强行覆盖；详情见日志。" % rc)
 
     bridge.log.connect(on_bridge_log)
     bridge.done.connect(finish_task, Qt.QueuedConnection)
@@ -664,13 +680,23 @@ def gui_main():
             warn_box("请先在候选列表里勾选至少一条要修补的候选。")
             return
         idxs = sorted(state["checked"])
-        ids = ",".join("%s#%s" % (state["items"][i]["file"], state["items"][i]["path_id"]) for i in idxs)
+        # v8：按“候选 id”逐行精确选择（文件#PathID#动作#属性），不再退化成 file#PathID
+        ids = ";".join(core._ensure_candidate_id(state["items"][i]) for i in idxs)
         if not dry:
             files = sorted({state["items"][i]["file"] for i in idxs})
-            msg = ("即将修改 %d 处候选，涉及 %d 个文件：\n\n%s\n\n"
-                   "修改前会自动备份到输出目录的 backup 文件夹，并在 patch_log.json 记录哈希，可一键回滚。\n"
+            preview = []
+            for i in idxs[:10]:
+                it = state["items"][i]
+                preview.append("  · %s PID=%s %s" % (
+                    it.get("type", ""), it.get("path_id", ""),
+                    it.get("name") or it.get("evidence", "")))
+            if len(idxs) > 10:
+                preview.append("  … 共 %d 条" % len(idxs))
+            msg = ("即将修改 %d 条白名单候选，涉及 %d 个文件：\n\n%s\n\n"
+                   "同一对象的多条属性会合并为一次读写；修改前自动备份到输出目录 backup 文件夹，\n"
+                   "并在 patch_logs/ 与 patch_log.json 记录哈希，可一键回滚。\n"
                    "游戏正在运行的话请先退出。是否继续？") % (
-                       len(idxs), len(files), "\n".join(files[:12]) + ("\n…" if len(files) > 12 else ""))
+                       len(idxs), len(files), "\n".join(preview))
             if not confirm_box(msg, "继续修补", "取消"):
                 return
         ns = argparse.Namespace(game_dir=g, scan=scan_path, dry_run=bool(dry), ids=ids,
@@ -703,17 +729,64 @@ def gui_main():
             "推荐流程：\n\n"
             "1. 选择游戏根目录（含游戏 exe 和 *_Data 的文件夹）。\n"
             "2. 点“① 只读体检”：判断引擎、位数、BepInEx 状态，不会改游戏。\n"
-            "3. 点“② 扫描候选”：只读扫描 Unity 资产，列出可自动修补的候选。\n"
-            "4. 在列表里勾选“选”列中要修补的条目（默认全不选）。\n"
+            "3. 点“② 扫描候选”：只读扫描 Unity 资产，列出 v8 白名单自动候选。\n"
+            "4. 在列表里勾选“选”列中要修补的条目（默认全不选；每行是精确的一条候选）。\n"
             "5. 先点“④ 预演（不改文件）”确认结果，再点“⑤ 修补选中（先备份）”。\n"
-            "6. 进游戏确认画面；想还原就点“⑥ 回滚上次修补”。\n\n"
+            "6. 修补成功后会自动重新扫描刷新列表；进游戏确认画面，想还原就点“⑥ 回滚上次修补”。\n\n"
             "提示：\n"
-            "· 实际修补必须勾选具体候选（白名单机制），脚本不会偷偷全改。\n"
-            "· 灰色“手动”候选（如删 Mesh、清贴图）脚本不会自动处理，请按使用说明用 UABEA / 3Dmigoto / BepInEx。\n"
+            "· v8 自动候选仅限白名单：材质 _BlockRatio 等属性（需材质/Shader 含 mosaic/censor 上下文）、Custom/MosaicCensorSimple 专项、以及 colMask 15→0。\n"
+            "· 同一对象多条属性会合并为一次读写，不会互相覆盖。\n"
+            "· 灰色“手动/参考”候选脚本不会自动处理；旧版 scan.json 需重新扫描后才能用 v8 修补。\n"
+            "· 失败不会覆盖旧 patch_log.json；不再生成 247MB 临时工作副本；批次日志也可单独用于回滚。\n"
+            "· 任何候选被跳过/拒绝都会返回非零退出码并提示，不再假装成功，也不会清空旧 patch_log.json。\n"
             "· 贴图本身画死的码（烘焙码）无法用本工具还原。\n"
-            "· 修改前请退出游戏；路径尽量全英文更稳妥。", "使用说明")
+            "· 修改前请退出游戏。", "使用说明")
 
+    # 高 DPI 下 QWidget.resize 使用逻辑像素，而 QScreen.availableGeometry 在
+    # Windows 上可能给出物理像素。先显示窗口取得真实 frameGeometry，再按
+    # devicePixelRatio 把逻辑外框约束到工作区内；这样标题栏、按钮和底部
+    # 日志框在 150% 缩放的小屏（如 1707x960）上也能完整看到。
     win.show()
+    app.processEvents()
+    screen = app.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        dpr = max(1.0, float(screen.devicePixelRatio() or 1.0))
+        avail_l = avail.x() / dpr
+        avail_t = avail.y() / dpr
+        avail_r = (avail.x() + avail.width()) / dpr
+        avail_b = (avail.y() + avail.height()) / dpr
+        frame = win.frameGeometry()
+        # 只在窗口外框本身大于工作区时缩小；能放下时优先保留宽度/高度并移动位置。
+        new_w = win.width() - int(math.ceil(frame.width() - (avail_r - avail_l))) if frame.width() > avail_r - avail_l else win.width()
+        new_h = win.height() - int(math.ceil(frame.height() - (avail_b - avail_t))) if frame.height() > avail_b - avail_t else win.height()
+        new_w = max(win.minimumWidth(), new_w)
+        new_h = max(win.minimumHeight(), new_h)
+        if new_w != win.width() or new_h != win.height():
+            win.resize(new_w, new_h)
+            app.processEvents()
+        # 固定本次适配后的最大外框：日志追加、候选表填充后 Qt 会按 sizeHint
+        # 自动把顶层窗口撑高，这里必须封顶，否则加载候选后仍会超出屏幕。
+        win.setMaximumSize(new_w, new_h)
+        if new_h < 700:
+            # 小屏紧凑布局：日志仍完整可见，把更多高度留给候选表（可滚动）。
+            log_box.setFixedHeight(108)
+        app.processEvents()
+        frame = win.frameGeometry()
+        pos_x, pos_y = frame.x(), frame.y()
+        if pos_x < avail_l:
+            pos_x = int(math.ceil(avail_l))
+        if pos_y < avail_t:
+            pos_y = int(math.ceil(avail_t))
+        if pos_x + frame.width() > avail_r:
+            pos_x = int(math.floor(avail_r - frame.width()))
+        if pos_y + frame.height() > avail_b:
+            pos_y = int(math.floor(avail_b - frame.height()))
+        pos_x = max(int(math.ceil(avail_l)), pos_x)
+        pos_y = max(int(math.ceil(avail_t)), pos_y)
+        if pos_x != frame.x() or pos_y != frame.y():
+            win.move(pos_x, pos_y)
+            app.processEvents()
     ret = app.exec()
     return int(ret) if isinstance(ret, int) else 0
 
